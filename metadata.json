@@ -1,0 +1,6 @@
+{
+  "name": "Neighbourhood Group Buy",
+  "description": "A group ordering applet designed for small community neighbours to pool orders, achieve bulk savings, track deliveries, upload TNG receipts, and generate leader checklists.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
