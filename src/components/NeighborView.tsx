@@ -4,12 +4,12 @@
  */
 
 import React, { useState, useMemo, useRef, useEffect } from 'react';
-import { motion } from 'motion/react';
+import { motion, AnimatePresence } from 'motion/react';
 import { 
   ShoppingBag, Trash2, Send, Clock, User, Phone, MapPin, 
   FileText, ArrowRight, ShieldCheck, AlertCircle, Upload, CheckCircle2, ChevronRight, RefreshCw, ShoppingCart,
   Share2, Gift, Users, Coins, Copy, Check, ExternalLink,
-  LogIn, LogOut, Award, ShieldAlert, PlusCircle
+  LogIn, LogOut, Award, ShieldAlert, PlusCircle, X
 } from 'lucide-react';
 import { Product, NeighbourOrder, GroupBuySettings, DiscountTier, OrderItem, GroupBuyRoom } from '../types';
 import TngQrModal from './TngQrModal';
@@ -49,6 +49,7 @@ interface NeighborViewProps {
   language?: 'en' | 'zh' | 'ms';
   activeRoomId?: string;
   onToggleOrderCollected?: (roomId: string, orderId: string, collected: boolean) => void;
+  onToggleOrderItemCollected?: (roomId: string, orderId: string, productId: string, collected: boolean, collectedQty?: number) => void;
 }
 
 export default function NeighborView({
@@ -82,6 +83,7 @@ export default function NeighborView({
   language = 'en',
   activeRoomId = '',
   onToggleOrderCollected,
+  onToggleOrderItemCollected,
 }: NeighborViewProps) {
   const lang = language || 'en';
   const t = {
@@ -175,6 +177,7 @@ export default function NeighborView({
   const [notes, setNotes] = useState('');
   
   // UI states
+  const [editedItems, setEditedItems] = useState<OrderItem[] | null>(null);
   const [zoomedImage, setZoomedImage] = useState<string | null>(null);
   const [focusedProductId, setFocusedProductId] = useState<string | null>(null);
   const [focusedQtyText, setFocusedQtyText] = useState<string>('');
@@ -187,6 +190,9 @@ export default function NeighborView({
   const [checkoutTotal, setCheckoutTotal] = useState(0);
   const [localSlipError, setLocalSlipError] = useState('');
   const [confirmCancelOrderId, setConfirmCancelOrderId] = useState<string | null>(null);
+  const [showCheckoutSuccessModal, setShowCheckoutSuccessModal] = useState(false);
+  const [successModalOrderId, setSuccessModalOrderId] = useState('');
+  const [successModalAmount, setSuccessModalAmount] = useState(0);
   const fileInputRef = useRef<HTMLInputElement>(null);
 
   // Refs for auto-increment / auto-decrement on click-and-hold (超过三秒后)
@@ -457,7 +463,7 @@ export default function NeighborView({
   };
 
   // Add-on & Append mode states for residents who want to purchase additional items inside the same group buy
-  const [orderAction, setOrderAction] = useState<'append' | 'overwrite'>('append');
+  const [orderAction, setOrderAction] = useState<'append' | 'overwrite'>('overwrite');
 
   // Build temporary items costing in cart
   const cartItemsCost = useMemo(() => {
@@ -480,7 +486,10 @@ export default function NeighborView({
     });
 
     const discountAmount = Number(((subtotal * cartEstimatedDiscount) / 100).toFixed(2));
-    const hasAlreadyPlacedOrder = orders.some(o => o.unitNumber?.trim().toUpperCase() === unitNo?.trim().toUpperCase());
+    const hasAlreadyPlacedOrder = orders.some(o => 
+      o.unitNumber?.trim().toUpperCase() === unitNo?.trim().toUpperCase() &&
+      o.neighbourName?.trim().toUpperCase() === name?.trim().toUpperCase()
+    );
     const deliveryFee = (cartTotalItems > 0 && (!hasAlreadyPlacedOrder || orderAction === 'overwrite')) ? settings.deliveryFeePerPerson : 0;
     const totalPayable = subtotal - discountAmount + deliveryFee;
 
@@ -491,18 +500,75 @@ export default function NeighborView({
       deliveryFee,
       totalPayable
     };
-  }, [cart, products, cartEstimatedDiscount, settings, cartTotalItems, orders, unitNo, orderAction]);
+  }, [cart, products, cartEstimatedDiscount, settings, cartTotalItems, orders, unitNo, name, orderAction]);
 
   const existingOrder = useMemo(() => {
     const cleanUnit = unitNo?.trim().toUpperCase();
-    if (!cleanUnit) return null;
-    return orders.find(o => o.unitNumber?.trim().toUpperCase() === cleanUnit);
-  }, [unitNo, orders]);
+    const cleanName = name?.trim().toUpperCase();
+    if (!cleanUnit || !cleanName) return null;
+    return orders.find(o => 
+      o.unitNumber?.trim().toUpperCase() === cleanUnit &&
+      o.neighbourName?.trim().toUpperCase() === cleanName
+    );
+  }, [unitNo, name, orders]);
 
   const addonDiffPrice = useMemo(() => {
     const coinDiscount = Number((coinsToUse * 0.1).toFixed(2));
     return Math.max(0, Number((cartItemsCost.totalPayable - coinDiscount).toFixed(2)));
   }, [cartItemsCost, coinsToUse]);
+
+  // Compute dynamic pricing based on collected/ticked items of active order
+  const collectedOrderCost = useMemo(() => {
+    if (!currentSimulatedOrder) {
+      return {
+        collectedItems: [],
+        collectedSubtotal: 0,
+        collectedDiscountAmount: 0,
+        collectedDeliveryFee: 0,
+        collectedCoinDiscount: 0,
+        collectedGrandTotal: 0,
+        collectedBalanceDue: 0,
+        hasUncollected: false
+      };
+    }
+    const isEditingThisReceipt = editedItems !== null;
+    const isArrivedOrCompleted = settings.status === 'arrived' || settings.status === 'completed';
+    const items = isEditingThisReceipt
+      ? (editedItems || [])
+      : (isArrivedOrCompleted 
+          ? currentSimulatedOrder.items.filter(item => item.collected !== false)
+          : currentSimulatedOrder.items);
+
+    const subtotal = items.reduce((sum, item) => {
+      const actualQty = isArrivedOrCompleted && !isEditingThisReceipt
+        ? (item.collectedQty !== undefined ? item.collectedQty : item.quantity)
+        : item.quantity;
+      return sum + (actualQty * item.unitPrice);
+    }, 0);
+    const discountAmount = Number(((subtotal * currentCommunityDiscount) / 100).toFixed(2));
+    const hasAnyCollected = items.length > 0;
+    const deliveryFee = hasAnyCollected ? currentSimulatedOrder.deliveryFee : 0;
+    const coinDiscount = currentSimulatedOrder.coinDiscount || 0;
+    const grandTotal = Math.max(0, subtotal - discountAmount + deliveryFee - coinDiscount);
+    const balanceDue = Math.max(0, grandTotal - (currentSimulatedOrder.previousPaidAmount || 0));
+    
+    // An item is uncollected/shorted if collected is explicitly false OR the collectedQty is less than ordered quantity
+    const hasUncollected = isArrivedOrCompleted && currentSimulatedOrder.items.some(item => {
+      const actualQty = item.collectedQty !== undefined ? item.collectedQty : item.quantity;
+      return item.collected === false || actualQty < item.quantity;
+    });
+
+    return {
+      collectedItems: items,
+      collectedSubtotal: subtotal,
+      collectedDiscountAmount: discountAmount,
+      collectedDeliveryFee: deliveryFee,
+      collectedCoinDiscount: coinDiscount,
+      collectedGrandTotal: grandTotal,
+      collectedBalanceDue: balanceDue,
+      hasUncollected
+    };
+  }, [currentSimulatedOrder, currentCommunityDiscount, settings.status, editedItems]);
 
   // Place order draft & Trigger Touch 'n Go checkout
   const handleCheckoutInit = (e: React.FormEvent) => {
@@ -528,7 +594,7 @@ export default function NeighborView({
 
     if (existingOrder && orderAction === 'append') {
       newOrder = {
-        id: 'no' + Date.now().toString().slice(-6),
+        id: 'no-' + Date.now() + '-' + Math.random().toString(36).slice(2, 9),
         neighbourName: name,
         unitNumber: unitNo,
         phoneNumber: phone,
@@ -547,12 +613,10 @@ export default function NeighborView({
 
       setCheckoutOrderId(newOrder.id);
       setCheckoutTotal(newOrder.totalPayable);
-      
-      alert(`Add-on order placed successfully! A separate new receipt has been generated with ID #${newOrder.id}. Amount payable: RM ${newOrder.totalPayable.toFixed(2)}. Please scan QR to complete payment.`);
     } else {
       // Standard flow (or overwrite)
       newOrder = {
-        id: 'no' + Date.now().toString().slice(-6),
+        id: 'no-' + Date.now() + '-' + Math.random().toString(36).slice(2, 9),
         neighbourName: name,
         unitNumber: unitNo,
         phoneNumber: phone,
@@ -585,8 +649,10 @@ export default function NeighborView({
       setPhone('');
     }
 
-    // Open TNG Modal
-    setIsQrModalOpen(true);
+    // Instead of immediate QR scanning, trigger the new order success informing modal
+    setSuccessModalOrderId(newOrder.id);
+    setSuccessModalAmount(newOrder.totalPayable);
+    setShowCheckoutSuccessModal(true);
   };
 
   // Scan finished, proceed to Slip Upload screen
@@ -1344,6 +1410,9 @@ export default function NeighborView({
                               <div key={order.id} className="bg-indigo-950/45 rounded-xl p-3 border border-indigo-900 text-left space-y-2 text-xs">
                                 <div className="flex justify-between items-center">
                                   <div className="font-mono text-[11px]">
+                                    <div className="text-[10px] text-indigo-300 font-sans font-bold flex items-center gap-1 mb-0.5">
+                                      <span>👤 {order.neighbourName}</span>
+                                    </div>
                                     <span className="text-white font-extrabold text-[12px]">RM {order.totalPayable.toFixed(2)}</span>
                                     <span className="text-indigo-400"> • ID #{order.id}</span>
                                   </div>
@@ -1411,29 +1480,33 @@ export default function NeighborView({
                                   
                                   {order.paymentStatus === 'pending_payment' && (
                                     <>
-                                      <button
-                                        type="button"
-                                        onClick={() => {
-                                          setCheckoutOrderId(order.id);
-                                          setCheckoutTotal(order.totalPayable);
-                                          setIsQrModalOpen(true);
-                                        }}
-                                        className="px-2 py-1 bg-emerald-600 hover:bg-emerald-700 text-white rounded-lg text-[9px] font-black transition-all cursor-pointer shadow-xs"
-                                      >
-                                        Scan Pay
-                                      </button>
-                                      <button
-                                        type="button"
-                                        onClick={() => {
-                                          setCheckoutOrderId(order.id);
-                                          setCheckoutTotal(order.totalPayable);
-                                          setShowSlipUploadScreen(true);
-                                          onSelectSimulatedOrder(order.id);
-                                        }}
-                                        className="px-2 py-1 bg-amber-550 hover:bg-amber-600 text-white rounded-lg text-[9px] font-semibold transition-all cursor-pointer shadow-xs"
-                                      >
-                                        Upload Slip
-                                      </button>
+                                      {(settings.status === 'arrived' || settings.status === 'completed') && (
+                                        <>
+                                          <button
+                                            type="button"
+                                            onClick={() => {
+                                              setCheckoutOrderId(order.id);
+                                              setCheckoutTotal(order.totalPayable);
+                                              setIsQrModalOpen(true);
+                                            }}
+                                            className="px-2 py-1 bg-emerald-600 hover:bg-emerald-700 text-white rounded-lg text-[9px] font-black transition-all cursor-pointer shadow-xs"
+                                          >
+                                            Scan Pay
+                                          </button>
+                                          <button
+                                            type="button"
+                                            onClick={() => {
+                                              setCheckoutOrderId(order.id);
+                                              setCheckoutTotal(order.totalPayable);
+                                              setShowSlipUploadScreen(true);
+                                              onSelectSimulatedOrder(order.id);
+                                            }}
+                                            className="px-2 py-1 bg-amber-550 hover:bg-amber-600 text-white rounded-lg text-[9px] font-semibold transition-all cursor-pointer shadow-xs"
+                                          >
+                                            Upload Slip
+                                          </button>
+                                        </>
+                                      )}
                                       {settings.status === 'gathering' && (
                                         confirmCancelOrderId === order.id ? (
                                           <div className="flex items-center gap-1 bg-rose-50 border border-rose-200/50 rounded-lg p-1 animate-in fade-in zoom-in-95 duration-100 shrink-0">
@@ -1488,12 +1561,12 @@ export default function NeighborView({
                             Invite residents to order! Give your unique referral Unit ID <strong className="text-amber-300 uppercase tracking-widest font-extrabold font-mono">{activeProfile.unitNo}</strong> on checkout or send them this direct link:
                           </p>
                           <div className="bg-indigo-950 px-2 py-1.5 rounded border border-indigo-900/60 font-mono text-[9.5px] text-indigo-300 break-all select-all font-semibold">
-                            {window.location.origin}{window.location.pathname}?room=room-veggies-eggs&ref={activeProfile.unitNo.replace(/\s+/g, '')}
+                            {window.location.origin}{window.location.pathname}?room={activeRoomId || "room-veggies-eggs"}&ref={activeProfile.unitNo.replace(/\s+/g, '')}
                           </div>
                           <button
                             type="button"
                             onClick={() => {
-                              const shareUrl = `${window.location.origin}${window.location.pathname}?room=room-veggies-eggs&ref=${activeProfile.unitNo.replace(/\s+/g, '')}`;
+                              const shareUrl = `${window.location.origin}${window.location.pathname}?room=${activeRoomId || "room-veggies-eggs"}&ref=${activeProfile.unitNo.replace(/\s+/g, '')}`;
                               navigator.clipboard.writeText(shareUrl);
                               alert("Referral URL successfully copied to clipboard!");
                             }}
@@ -1704,81 +1777,131 @@ export default function NeighborView({
                 <h4 className="font-bold text-slate-800 text-sm">Receipt for {currentSimulatedOrder.neighbourName}</h4>
                 <div className="text-[11px] text-slate-400 font-mono mt-0.5 flex flex-wrap items-center gap-2">
                   <span>Order ID: #{currentSimulatedOrder.id}</span>
-                  {currentSimulatedOrder.paymentStatus !== 'approved' && settings.status === 'gathering' && (
-                    confirmCancelOrderId === currentSimulatedOrder.id ? (
-                      <span className="inline-flex items-center gap-1 bg-rose-50 border border-rose-100 rounded px-1.5 py-0.5 text-[10px]">
-                        <span className="text-rose-700 font-extrabold">Confirm Cancel?</span>
-                        <button
-                          type="button"
-                          onClick={() => {
-                            onDeleteOrder(currentSimulatedOrder.id);
-                            setConfirmCancelOrderId(null);
-                            onSelectSimulatedOrder(null);
-                            if (checkoutOrderId === currentSimulatedOrder.id) {
-                              setCheckoutOrderId(null);
-                            }
-                          }}
-                          className="px-1.5 py-0.5 bg-rose-600 hover:bg-rose-700 text-white rounded text-[9px] font-black cursor-pointer shadow-xs"
-                        >
-                          Yes
-                        </button>
-                        <button
-                          type="button"
-                          onClick={() => setConfirmCancelOrderId(null)}
-                          className="px-1.5 py-0.5 bg-slate-200 hover:bg-slate-300 text-slate-700 rounded text-[9px] font-medium cursor-pointer"
-                        >
-                          No
-                        </button>
-                      </span>
-                    ) : (
-                      <button
-                        type="button"
-                        onClick={() => setConfirmCancelOrderId(currentSimulatedOrder.id)}
-                        className="text-rose-600 hover:text-rose-800 hover:underline font-black cursor-pointer text-[10.5px] bg-rose-50 px-1.5 py-0.5 rounded border border-rose-150 inline-flex items-center gap-0.5"
-                      >
-                        🗑️ Cancel Order (取消订单)
-                      </button>
-                    )
-                  )}
                 </div>
               </div>
               <span className={`px-2 py-0.5 rounded text-[10px] font-bold uppercase font-mono ${
                 currentSimulatedOrder.paymentStatus === 'approved' ? 'bg-emerald-50 text-emerald-700 border border-emerald-100' :
                 currentSimulatedOrder.paymentStatus === 'paid_submitted' ? 'bg-amber-50 text-amber-700 border border-amber-100' :
-                'bg-red-50 text-red-700 border border-red-100'
+                (settings.status !== 'arrived' && settings.status !== 'completed') ? 'bg-indigo-50 text-indigo-700 border border-indigo-100' :
+                'bg-rose-50 text-rose-700 border border-rose-105'
               }`}>
                 {currentSimulatedOrder.paymentStatus === 'approved' ? 'Payment Approved' :
                  currentSimulatedOrder.paymentStatus === 'paid_submitted' ? 'Submitted Slip' :
+                 (settings.status !== 'arrived' && settings.status !== 'completed') ? 'Awaiting Arrival' :
                  'Awaiting Payment'}
               </span>
             </div>
 
-            {/* Quick Add-on/Modify Call-to-action */}
-            {settings.status === 'gathering' && (
-              <div className="bg-amber-50/75 border border-amber-200 rounded-2xl p-4 text-xs space-y-2.5">
-                <div className="flex items-start gap-1.5 text-amber-900 font-sans">
-                  <span className="text-base">🛒</span>
+            {/* Direct Edit and Cancel Controls under gathering status */}
+            {settings.status === 'gathering' && editedItems === null && (
+              <div className="bg-amber-50 border border-amber-200 rounded-2xl p-4 text-xs space-y-2.5">
+                <div className="flex items-start gap-1.5 text-amber-900">
+                  <span className="text-base">✏️</span>
                   <div>
-                    <p className="font-black uppercase tracking-wide text-[10.5px]">Add-on Items to Pool (追加商品/修改数量)</p>
-                    <p className="text-[10px] text-amber-700 leading-normal mt-0.5">
-                      Want to buy other items or increase quantities? The order period is still <strong>open (正在募集中)</strong>!
+                    <p className="font-sans font-black uppercase tracking-wide text-[11px]">{language === 'zh' ? '自由修改采购商品及数量' : 'Edit Receipt Goods & QTY'}</p>
+                    <p className="font-sans text-[10px] text-amber-700 leading-normal mt-0.5">
+                      {language === 'zh' 
+                        ? '只要本场拼单仍处于【正在募集中】状态，邻居随时可以点击修改单内商品、增减数量、添加其他拼单商品，或直接取消整个拼单。'
+                        : 'As long as the campaign is still GATHERING, you can freely modify lines, tweak QTYs, append other items, or cancel your order anytime!'}
                     </p>
                   </div>
                 </div>
-                <button
-                  type="button"
-                  onClick={() => {
-                    onSelectSimulatedOrder(null);
-                    // Also guarantee input fields match this order
-                    setName(currentSimulatedOrder.neighbourName);
-                    setUnitNo(currentSimulatedOrder.unitNumber);
-                    setPhone(currentSimulatedOrder.phoneNumber);
-                    setActiveProfileUnit?.(currentSimulatedOrder.unitNumber.trim().toUpperCase());
-                  }}
-                  className="w-full py-2 bg-amber-500 hover:bg-amber-600 text-white rounded-xl text-[10.5px] font-black uppercase tracking-wider transition-colors cursor-pointer flex items-center justify-center gap-1.5 shadow-sm"
-                >
-                  <PlusCircle className="w-4 h-4 text-white" /> Start Adding More Items (开始追加)
-                </button>
+                
+                <div className="grid grid-cols-2 gap-2">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setEditedItems(currentSimulatedOrder.items.map(it => ({ ...it })));
+                    }}
+                    className="py-2.5 bg-amber-500 hover:bg-amber-600 text-white rounded-xl text-[10.5px] font-black uppercase tracking-wider transition-colors cursor-pointer flex items-center justify-center gap-1 shadow-sm font-sans"
+                  >
+                    ✏️ {language === 'zh' ? '开始修改订单' : 'Edit Order'}
+                  </button>
+
+                  {confirmCancelOrderId === currentSimulatedOrder.id ? (
+                    <div className="flex items-center justify-center gap-1 bg-rose-50 border border-rose-200 rounded-xl p-1">
+                      <button
+                        type="button"
+                        onClick={() => {
+                          onDeleteOrder(currentSimulatedOrder.id);
+                          setConfirmCancelOrderId(null);
+                          onSelectSimulatedOrder(null);
+                          setEditedItems(null);
+                        }}
+                        className="px-2 py-1 bg-rose-600 hover:bg-rose-700 text-white rounded-lg text-[9.5px] font-black cursor-pointer shadow-xs font-sans"
+                      >
+                        {language === 'zh' ? '确认取消' : 'Yes, Cancel'}
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setConfirmCancelOrderId(null)}
+                        className="px-2 py-1 bg-slate-200 hover:bg-slate-300 text-slate-700 rounded-lg text-[9.5px] font-medium cursor-pointer font-sans"
+                      >
+                        {language === 'zh' ? '保留' : 'No'}
+                      </button>
+                    </div>
+                  ) : (
+                    <button
+                      type="button"
+                      onClick={() => setConfirmCancelOrderId(currentSimulatedOrder.id)}
+                      className="py-2.5 bg-rose-50 hover:bg-rose-100 border border-rose-205 text-rose-700 rounded-xl text-[10.5px] font-black uppercase tracking-wider transition-colors cursor-pointer flex items-center justify-center gap-1 font-sans"
+                    >
+                      🗑️ {language === 'zh' ? '撤销/取消订单' : 'Cancel Order'}
+                    </button>
+                  )}
+                </div>
+              </div>
+            )}
+
+            {/* Editing State Warning + Actions */}
+            {settings.status === 'gathering' && editedItems !== null && (
+              <div className="bg-emerald-50 border border-emerald-200 rounded-2xl p-4 text-xs space-y-2.5">
+                <div className="flex items-start gap-1.5 text-emerald-900 bg-emerald-50/50 rounded-lg p-1">
+                  <span className="text-base">⚠️</span>
+                  <p className="font-sans text-[10px] text-emerald-800 leading-normal font-medium">
+                    {language === 'zh' 
+                      ? '您正在编辑订单草稿。请点击下方“保存并重发拼单”以提交覆盖。未保存的改动会丢失。'
+                      : 'You are editing order lines. Tap "Save & Repost Order" to lock in updates. Unsaved changes will be discarded.'}
+                  </p>
+                </div>
+                <div className="grid grid-cols-2 gap-2">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      const subTotalCalculated = (editedItems || []).reduce((sum, item) => sum + (item.quantity * item.unitPrice), 0);
+                      const discountCalculated = Number(((subTotalCalculated * currentCommunityDiscount) / 100).toFixed(2));
+                      const deliveryFeeCalculated = (editedItems || []).length > 0 ? currentSimulatedOrder.deliveryFee : 0;
+                      const coinDiscountCalculated = currentSimulatedOrder.coinDiscount || 0;
+                      const grandTotalVal = Math.max(0, subTotalCalculated - discountCalculated + deliveryFeeCalculated - coinDiscountCalculated);
+                      
+                      const updatedOrder: NeighbourOrder = {
+                        ...currentSimulatedOrder,
+                        items: editedItems || [],
+                        subtotal: subTotalCalculated,
+                        discountAmount: discountCalculated,
+                        deliveryFee: deliveryFeeCalculated,
+                        totalPayable: grandTotalVal,
+                        submittedAt: new Date().toISOString()
+                      };
+                      
+                      onAddOrder(updatedOrder, false); // uses handleAddOrder where it filters by ID
+                      setEditedItems(null);
+                      alert(language === 'zh' ? '订单修改已成功发布！' : 'Order modification has been successfully published!');
+                    }}
+                    className="py-2.5 bg-emerald-600 hover:bg-emerald-700 text-white rounded-xl text-[10.5px] font-black uppercase tracking-wider cursor-pointer shadow-sm font-sans"
+                  >
+                    💾 {language === 'zh' ? '保存并重发拼单' : 'Save & Repost'}
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setEditedItems(null);
+                    }}
+                    className="py-2.5 bg-slate-200 hover:bg-slate-350 text-slate-700 rounded-xl text-[10.5px] font-black uppercase tracking-wider cursor-pointer font-sans"
+                  >
+                    ❌ {language === 'zh' ? '放弃修改' : 'Discard'}
+                  </button>
+                </div>
               </div>
             )}
 
@@ -1793,7 +1916,7 @@ export default function NeighborView({
                 <span>Phone: <strong>{currentSimulatedOrder.phoneNumber}</strong></span>
               </div>
               {currentSimulatedOrder.notes && (
-                <div className="flex items-start gap-2 pt-1 border-t border-slate-200/50 mt-1">
+                <div className="flex items-start gap-2 pt-1 border-t border-slate-200/50 mt-1 pb-2">
                   <FileText className="w-3.5 h-3.5 text-slate-400 shrink-0 mt-0.5" />
                   <span className="italic">"{currentSimulatedOrder.notes}"</span>
                 </div>
@@ -1802,39 +1925,284 @@ export default function NeighborView({
 
             {/* Items display */}
             <div>
-              <span className="text-xs text-slate-400 font-medium tracking-wider uppercase block mb-1.5">Items in Pool Request</span>
-              <div className="space-y-1.5">
-                {currentSimulatedOrder.items.map(item => (
-                  <div key={item.productId} className="flex justify-between items-center text-xs font-sans text-slate-700 bg-slate-50/50 p-2 rounded">
-                    <div>
-                      <span className="font-medium text-slate-800">{item.productName}</span>
-                      <span className="text-[10px] text-slate-400 block font-mono">Qty: {item.quantity} × RM {item.unitPrice.toFixed(2)}</span>
-                    </div>
-                    <span className="font-bold text-slate-800 font-mono">RM {(item.quantity * item.unitPrice).toFixed(2)}</span>
-                  </div>
-                ))}
+              <div className="flex items-center justify-between mb-2">
+                <span className="text-[10.5px] text-slate-500 font-bold tracking-wider uppercase block">
+                  {settings.status === 'arrived' || settings.status === 'completed'
+                    ? (lang === 'zh' ? '🛒 订单内商品详情 (勾选已拿取的货)' : lang === 'ms' ? '🛒 Senarai Produk (Kutipan)' : '🛒 Ordered Products (Tick if Collected)')
+                    : (lang === 'zh' ? '🛒 订单内商品详情' : lang === 'ms' ? '🛒 Perincian Pesanan' : '🛒 Ordered Products')
+                  }
+                </span>
+                {(settings.status === 'arrived' || settings.status === 'completed') && collectedOrderCost.hasUncollected && (
+                  <span className="text-[9.5px] px-1.5 py-0.5 bg-amber-100 text-amber-850 font-black rounded animate-pulse">
+                    {lang === 'zh' ? '⚠️ 已自动调整实付金额' : '⚠️ Price auto-adjusted'}
+                  </span>
+                )}
               </div>
+              
+              {/* 💡 Friendly Help Banner */}
+              {(settings.status === 'arrived' || settings.status === 'completed') && (
+                <div className="bg-sky-50 border border-sky-100/60 rounded-xl p-2.5 mb-2.5 text-[10.5px] text-sky-800 leading-relaxed font-sans text-left">
+                  {lang === 'zh'
+                    ? '💡 提示：团长配货运抵后，您领货时拿到什么就勾选什么。若有商品缺货/未拿，请取消勾选。最终付款收据会自动扣减该差额，您只需支付已勾选到货的产品！'
+                    : lang === 'ms'
+                    ? '💡 Nota: Apabila barang sampai, sila semak & tick produk yang anda terima sahaja. Jika ada barang tiada stok, buang tick. Harga resit akan dikurangkan secara automatik!'
+                    : '💡 Note: When collecting, tick only the products you actually received. For any missing/out of stock items, untick them. Your final Grand Total will automatically adjust so you only pay for what arrived!'}
+                </div>
+              )}
+
+              <div className="space-y-1.5">
+                {(() => {
+                  const itemsToRender = editedItems !== null ? editedItems : currentSimulatedOrder.items;
+
+                  if (itemsToRender.length === 0) {
+                    return (
+                      <p className="text-center text-xs text-slate-400 py-6 border border-dashed rounded-xl border-slate-200 font-sans">
+                        {lang === 'zh' ? '当前订单草稿为空。请添加商品！' : 'This order draft is currently empty. Add items below!'}
+                      </p>
+                    );
+                  }
+
+                  return itemsToRender.map(item => {
+                    const isArrivedOrCompleted = settings.status === 'arrived' || settings.status === 'completed';
+                    const isItemCollected = editedItems !== null || !isArrivedOrCompleted || item.collected !== false;
+                    const actualCollectedQty = isArrivedOrCompleted && item.collectedQty !== undefined ? item.collectedQty : item.quantity;
+                    
+                    return (
+                      <div
+                        key={item.productId}
+                        className={`flex justify-between items-center text-xs font-sans p-2 rounded-xl transition-all border ${
+                          isItemCollected
+                            ? 'bg-emerald-500/5 border-emerald-500/10 text-slate-800'
+                            : 'bg-slate-50 border-slate-200 text-slate-450 line-through'
+                        }`}
+                      >
+                        <div className="flex items-center gap-2 text-left flex-1 min-w-0">
+                          {isArrivedOrCompleted && editedItems === null && (
+                            <input
+                              type="checkbox"
+                              checked={isItemCollected}
+                              id={`chk-col-${item.productId}`}
+                              onChange={(e) => {
+                                onToggleOrderItemCollected?.(
+                                  activeRoomId || '',
+                                  currentSimulatedOrder.id,
+                                  item.productId,
+                                  e.target.checked
+                                );
+                              }}
+                              className="w-4 h-4 text-emerald-600 border-slate-300 rounded focus:ring-emerald-500 cursor-pointer shrink-0"
+                            />
+                          )}
+                          <div className="block text-left min-w-0 pr-2 flex-1">
+                            {/* Wraps fully without truncation */}
+                            <span className={`font-semibold text-xs whitespace-normal break-words block ${isItemCollected ? 'text-slate-800' : 'text-slate-450 line-through'}`}>
+                              {item.productName}
+                            </span>
+                            
+                            <div className="mt-0.5 flex flex-wrap items-center gap-1.5 leading-none">
+                              {isArrivedOrCompleted ? (
+                                isItemCollected ? (
+                                  <>
+                                    <span className="text-[10px] font-mono text-slate-400">
+                                      Ordered: {item.quantity} × RM {item.unitPrice.toFixed(2)}
+                                    </span>
+                                    {/* Inline compact quantity editor - corrected 'Rec' to 'QTY' */}
+                                    <div className="inline-flex items-center gap-1 bg-white border border-slate-200 rounded px-1 py-0.5 shadow-2xs">
+                                      <span className="text-[9px] text-slate-400 font-bold uppercase">{lang === 'zh' ? '实收' : 'QTY'}:</span>
+                                      <input
+                                        type="number"
+                                        min="1"
+                                        max={item.quantity}
+                                        value={actualCollectedQty}
+                                        onChange={(e) => {
+                                          let val = parseInt(e.target.value, 10);
+                                          if (isNaN(val)) val = 1;
+                                          if (val < 1) val = 1;
+                                          if (val > item.quantity) val = item.quantity;
+                                          onToggleOrderItemCollected?.(
+                                            activeRoomId || '',
+                                            currentSimulatedOrder.id,
+                                            item.productId,
+                                            true,
+                                            val
+                                          );
+                                        }}
+                                        className="w-7 text-center text-[10.5px] font-black font-mono text-emerald-700 bg-transparent focus:ring-0 focus:outline-hidden p-0 border-0 h-3 min-w-0 inline-block align-middle"
+                                      />
+                                    </div>
+                                    {actualCollectedQty < item.quantity && (
+                                      <span className="text-[9px] bg-amber-50 border border-amber-100 text-amber-800 font-bold px-1 py-0.2 rounded ml-1 animate-pulse uppercase tracking-tight">
+                                        {lang === 'zh' ? `少 ${item.quantity - actualCollectedQty} 件` : `Short -${item.quantity - actualCollectedQty}`}
+                                      </span>
+                                    )}
+                                  </>
+                                ) : (
+                                  <span className="text-[10px] font-mono text-slate-405">
+                                    Qty: {item.quantity} × RM {item.unitPrice.toFixed(2)}
+                                    <span className="ml-1.5 text-rose-650 font-sans font-bold uppercase text-[9px] bg-rose-50 px-1 py-0.2 rounded inline-block no-underline">
+                                      {lang === 'zh' ? '缺货/未拿到' : lang === 'ms' ? 'Tiada Stok' : 'Not Collected'}
+                                    </span>
+                                  </span>
+                                )
+                              ) : (
+                                <span className="text-[10px] font-mono text-slate-400">
+                                  {lang === 'zh' ? '单价' : lang === 'ms' ? 'Harga seunit' : 'Price'}: RM {item.unitPrice.toFixed(2)} / {item.unit || 'unit'}
+                                </span>
+                              )}
+                            </div>
+                          </div>
+                        </div>
+                        
+                        {/* If editing receipt under gathering status, show quick controls */}
+                        {editedItems !== null ? (
+                          <div className="flex items-center gap-1 shrink-0 pl-2">
+                            <button
+                              type="button"
+                              onClick={() => {
+                                const updated = (editedItems || []).map(it => {
+                                  if (it.productId === item.productId) {
+                                    const nextQty = Math.max(1, it.quantity - 1);
+                                    return { ...it, quantity: nextQty };
+                                  }
+                                  return it;
+                                });
+                                setEditedItems(updated);
+                              }}
+                              className="w-5 h-5 bg-slate-100 hover:bg-slate-200 text-slate-700 font-extrabold flex items-center justify-center rounded-md text-xs cursor-pointer select-none transition-colors font-sans"
+                            >
+                              -
+                            </button>
+                            <span className="font-mono font-black text-xs min-w-[20px] text-center">
+                              {item.quantity}
+                            </span>
+                            <button
+                              type="button"
+                              onClick={() => {
+                                const updated = (editedItems || []).map(it => {
+                                  if (it.productId === item.productId) {
+                                    return { ...it, quantity: it.quantity + 1 };
+                                  }
+                                  return it;
+                                });
+                                setEditedItems(updated);
+                              }}
+                              className="w-5 h-5 bg-slate-100 hover:bg-slate-200 text-slate-700 font-extrabold flex items-center justify-center rounded-md text-xs cursor-pointer select-none transition-colors font-sans"
+                            >
+                              +
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => {
+                                const updated = (editedItems || []).filter(it => it.productId !== item.productId);
+                                setEditedItems(updated);
+                              }}
+                              className="ml-2 w-5 h-5 text-slate-400 hover:text-rose-600 hover:bg-rose-50 flex items-center justify-center rounded-md transition-colors cursor-pointer text-[10px] font-bold"
+                              title="Remove item"
+                            >
+                              ✕
+                            </button>
+                          </div>
+                        ) : (
+                          <span className={`font-semibold font-mono text-right shrink-0 ${isItemCollected ? 'text-slate-800' : 'text-slate-400 line-through'}`}>
+                            RM {((isItemCollected ? actualCollectedQty : item.quantity) * item.unitPrice).toFixed(2)}
+                          </span>
+                        )}
+                      </div>
+                    );
+                  });
+                })()}
+              </div>
+
+              {/* Extra product adder option when editing order draft */}
+              {settings.status === 'gathering' && editedItems !== null && (
+                <div className="mt-3 bg-slate-50/80 border border-slate-200 rounded-2xl p-3 space-y-2 text-left font-sans">
+                  <p className="text-[10px] text-slate-500 font-black tracking-wide uppercase font-sans">
+                    {lang === 'zh' ? '➕ 添加其他拼单商品' : '➕ Add Other Campaign Items'}
+                  </p>
+                  
+                  {(() => {
+                    // Filter products that aren't already added to the editedItems draft
+                    const existingProductIds = new Set((editedItems || []).map(it => it.productId));
+                    const addableProducts = (campaignProducts || []).filter(prod => !existingProductIds.has(prod.id));
+
+                    if (addableProducts.length === 0) {
+                      return (
+                        <p className="text-[9.5px] text-slate-405 italic font-sans text-slate-400">
+                          {lang === 'zh' ? '已添加本场所有上架产品。' : 'All available products have been added to edit list.'}
+                        </p>
+                      );
+                    }
+
+                    return (
+                      <div className="grid grid-cols-1 sm:grid-cols-2 gap-1.5 max-h-[140px] overflow-y-auto">
+                        {addableProducts.map(prod => (
+                          <button
+                            key={prod.id}
+                            type="button"
+                            onClick={() => {
+                              const newItem: OrderItem = {
+                                productId: prod.id,
+                                productName: prod.name,
+                                quantity: 1,
+                                unitPrice: prod.price,
+                                unit: prod.unit
+                              };
+                              setEditedItems([...(editedItems || []), newItem]);
+                            }}
+                            className="flex items-center gap-2 p-1.5 bg-white hover:bg-slate-50 border border-slate-200 rounded-xl text-left text-[11px] transition-all cursor-pointer font-sans"
+                          >
+                            {prod.imageUrl && (
+                              <img
+                                src={prod.imageUrl}
+                                alt=""
+                                className="w-5 h-5 rounded object-cover shrink-0"
+                                referrerPolicy="no-referrer"
+                              />
+                            )}
+                            <div className="flex-1 min-w-0">
+                              <p className="font-semibold text-slate-800 truncate leading-tight font-sans">{prod.name}</p>
+                              <p className="text-[9px] text-slate-400 font-mono font-medium">RM {prod.price.toFixed(2)} / {prod.unit}</p>
+                            </div>
+                            <span className="text-[10px] text-emerald-600 font-black pr-1 font-mono shrink-0 font-sans">+ Add</span>
+                          </button>
+                        ))}
+                      </div>
+                    );
+                  })()}
+                </div>
+              )}
             </div>
 
             {/* Cost Breakdowns */}
-            <div className="bg-slate-50 py-2 px-3.5 rounded-xl text-xs space-y-1.5 font-mono border border-slate-100">
+            <div className="bg-slate-50 py-2.5 px-3.5 rounded-xl text-xs space-y-1.5 font-mono border border-slate-100 text-left">
               <div className="flex justify-between">
-                <span>Subtotal:</span>
-                <span className="text-slate-700 font-bold">RM {currentSimulatedOrder.subtotal.toFixed(2)}</span>
+                <span>
+                  {settings.status === 'arrived' || settings.status === 'completed'
+                    ? (lang === 'zh' ? 'Subtotal (已到货小计):' : 'Collected Subtotal:')
+                    : (lang === 'zh' ? '商品小计 (Subtotal):' : 'Subtotal:')
+                  }
+                </span>
+                <span className="text-slate-700 font-bold">RM {collectedOrderCost.collectedSubtotal.toFixed(2)}</span>
               </div>
-              {currentSimulatedOrder.discountAmount > 0 && (
+              {collectedOrderCost.collectedDiscountAmount > 0 && (
                 <div className="flex justify-between text-emerald-600 font-bold">
                   <span>Tier Pooling Discount ({currentCommunityDiscount}%):</span>
-                  <span>-RM {currentSimulatedOrder.discountAmount.toFixed(2)}</span>
+                  <span>-RM {collectedOrderCost.collectedDiscountAmount.toFixed(2)}</span>
                 </div>
               )}
               <div className="flex justify-between">
                 <span>Distribution Handling Fee:</span>
-                <span className="text-slate-700">RM {currentSimulatedOrder.deliveryFee.toFixed(2)}</span>
+                <span className="text-slate-700">RM {collectedOrderCost.collectedDeliveryFee.toFixed(2)}</span>
               </div>
+              {collectedOrderCost.collectedCoinDiscount > 0 && (
+                <div className="flex justify-between text-amber-600 font-bold">
+                  <span>Coins Cashback Discount:</span>
+                  <span>-RM {collectedOrderCost.collectedCoinDiscount.toFixed(2)}</span>
+                </div>
+              )}
               <div className="flex justify-between font-sans text-sm font-bold text-slate-800 border-t border-slate-200/60 pt-1.5 mt-1.5">
-                <span>Grand Total:</span>
-                <span className="text-emerald-700 text-base font-black font-mono">RM {currentSimulatedOrder.totalPayable.toFixed(2)}</span>
+                <span>Grand Total ({lang === 'zh' ? '最终实付总额' : 'Final Grand Total'}):</span>
+                <span className="text-emerald-700 text-base font-black font-mono">RM {collectedOrderCost.collectedGrandTotal.toFixed(2)}</span>
               </div>
               {currentSimulatedOrder.previousPaidAmount && currentSimulatedOrder.previousPaidAmount > 0 ? (
                 <div className="space-y-1 pt-1.5 mt-1.5 border-t border-dashed border-slate-200 font-sans text-[11px]">
@@ -1843,8 +2211,8 @@ export default function NeighborView({
                     <span className="font-mono">RM {currentSimulatedOrder.previousPaidAmount.toFixed(2)}</span>
                   </div>
                   <div className="flex justify-between text-amber-700 font-bold">
-                    <span>Add-on Balance Due (追加需付):</span>
-                    <span className="text-xs font-black font-mono">RM {(currentSimulatedOrder.additionalAmountPayable ?? (currentSimulatedOrder.totalPayable - currentSimulatedOrder.previousPaidAmount)).toFixed(2)}</span>
+                    <span>Add-on Balance Due (按到货追加需付):</span>
+                    <span className="text-xs font-black font-mono">RM {collectedOrderCost.collectedBalanceDue.toFixed(2)}</span>
                   </div>
                 </div>
               ) : null}
@@ -1887,114 +2255,70 @@ export default function NeighborView({
                       type="button"
                       onClick={() => {
                         setCheckoutOrderId(currentSimulatedOrder.id);
-                        setCheckoutTotal(currentSimulatedOrder.additionalAmountPayable ?? currentSimulatedOrder.totalPayable);
+                        setCheckoutTotal(collectedOrderCost.collectedBalanceDue);
                         setShowSlipUploadScreen(true);
                       }}
                       className="w-full py-2 bg-amber-50 hover:bg-amber-100 border border-amber-200 text-amber-800 rounded-xl text-xs font-bold text-center flex items-center justify-center gap-1.5 cursor-pointer mt-1 font-sans transition-colors"
                     >
-                      🔄 Upload New Receipt (重新上传付款单)
+                      🔄 Upload New Receipt (按勾选实到货重新上传)
                     </button>
                   </div>
                 )}
               </div>
             ) : (
               /* AWAITING PAYMENT SUBMISSION CASE */
-              <div className="space-y-3">
-                <div className="bg-red-500/10 border border-red-500/20 rounded-xl p-3 text-red-700 text-xs flex items-start gap-2">
-                  <AlertCircle className="w-5 h-5 text-red-500 shrink-0 mt-0.5" />
-                  <div>
-                    <p className="font-bold">Ref receipt required</p>
-                    <p className="text-[10px] text-red-600/95 mt-0.5">
-                      {currentSimulatedOrder.previousPaidAmount && currentSimulatedOrder.previousPaidAmount > 0 
-                        ? `Please submit proof for the remaining RM ${(currentSimulatedOrder.additionalAmountPayable ?? (currentSimulatedOrder.totalPayable - currentSimulatedOrder.previousPaidAmount)).toFixed(2)}.`
-                        : "We haven't received your Touch 'n Go transaction screenshot yet."}
+              <div className="space-y-3 text-left">
+                {(settings.status === 'arrived' || settings.status === 'completed') ? (
+                  <>
+                    <div className="bg-red-500/10 border border-red-500/20 rounded-xl p-3 text-red-700 text-xs flex items-start gap-2">
+                      <AlertCircle className="w-5 h-5 text-red-500 shrink-0 mt-0.5" />
+                      <div>
+                        <p className="font-bold">Proof of payment required ({lang === 'zh' ? '需按实收金额付款' : 'Proof required'})</p>
+                        <p className="text-[10px] text-red-600/95 mt-0.5">
+                          {currentSimulatedOrder.previousPaidAmount && currentSimulatedOrder.previousPaidAmount > 0 
+                            ? `Please submit proof for the remaining RM ${collectedOrderCost.collectedBalanceDue.toFixed(2)} based on your checked received items.`
+                            : `Please submit your Touch 'n Go transaction screenshot for RM ${collectedOrderCost.collectedBalanceDue.toFixed(2)}.`}
+                        </p>
+                      </div>
+                    </div>
+
+                    <div className="grid grid-cols-2 gap-2">
+                      <button
+                        onClick={() => {
+                          setCheckoutOrderId(currentSimulatedOrder.id);
+                          setCheckoutTotal(collectedOrderCost.collectedBalanceDue);
+                          setIsQrModalOpen(true);
+                        }}
+                        className="py-2.5 bg-emerald-600 hover:bg-emerald-700 text-white rounded-xl text-xs font-bold text-center flex items-center justify-center gap-1.5 focus:outline-hidden cursor-pointer"
+                      >
+                        <span>Scan QR</span>
+                      </button>
+                      <button
+                        onClick={() => {
+                          setCheckoutOrderId(currentSimulatedOrder.id);
+                          setCheckoutTotal(collectedOrderCost.collectedBalanceDue);
+                          setShowSlipUploadScreen(true);
+                        }}
+                        className="py-2.5 bg-slate-200 hover:bg-slate-300 text-slate-700 rounded-lg text-xs font-bold text-center cursor-pointer"
+                      >
+                        Upload Slip
+                      </button>
+                    </div>
+                  </>
+                ) : (
+                  <div className="bg-blue-50/70 border border-blue-200/50 rounded-2xl p-4 text-blue-950 space-y-1 text-xs">
+                    <p className="font-sans font-black flex items-center gap-1.5 text-blue-900 leading-none">
+                      <span>🕒</span> {lang === 'zh' ? '货到付款安全机制：暂无需支付' : lang === 'ms' ? 'Belum Perlu Bayar (Bayar Masa Ambil)' : 'Secure Post-Arrival Payment'}
+                    </p>
+                    <p className="text-[10.5px] text-slate-500 leading-relaxed font-sans font-medium">
+                      {lang === 'zh'
+                        ? '拼货活动正在进行中。为防漏发缺货，本平台不提倡在货到大厅理货前提前付款。请等团长理货并在WhatsApp居民群发布【已到货(Arrived)】通知后，来大厅提货并进行实物勾选，而后再扫码付款。'
+                        : lang === 'ms'
+                        ? 'Sila tunggu sehingga barang sampai ("Arrived"). Apabila sedia dikutip, sahkan barangan fizikal dahulu dan bayar jumlah tepat.'
+                        : 'Your order is pooled! To prevent issues with short deliveries or weight variances, prepayment is disabled. Payment becomes active when items arrive.'}
                     </p>
                   </div>
-                </div>
-
-                <div className="grid grid-cols-2 gap-2">
-                  <button
-                    onClick={() => {
-                      setCheckoutOrderId(currentSimulatedOrder.id);
-                      setCheckoutTotal(currentSimulatedOrder.additionalAmountPayable ?? currentSimulatedOrder.totalPayable);
-                      setIsQrModalOpen(true);
-                    }}
-                    className="py-2.5 bg-emerald-600 hover:bg-emerald-700 text-white rounded-xl text-xs font-bold text-center flex items-center justify-center gap-1.5 focus:outline-hidden"
-                  >
-                    <span>Scan QR</span>
-                  </button>
-                  <button
-                    onClick={() => {
-                      setCheckoutOrderId(currentSimulatedOrder.id);
-                      setCheckoutTotal(currentSimulatedOrder.additionalAmountPayable ?? currentSimulatedOrder.totalPayable);
-                      setShowSlipUploadScreen(true);
-                    }}
-                    className="py-2.5 bg-slate-200 hover:bg-slate-300 text-slate-700 rounded-lg text-xs font-bold text-center"
-                  >
-                    Upload Slip
-                  </button>
-                </div>
-
-                {/* 🎁 Package Collection Confirmation Section (🎁 签收提货模块) */}
-                <div className="border border-slate-100 rounded-2xl p-4 bg-white space-y-4 shadow-3xs mt-4">
-                  <div className="flex items-center gap-2">
-                    <Gift className="w-5 h-5 text-emerald-600" />
-                    <h5 className="font-sans font-black text-xs sm:text-sm text-slate-800">
-                      {lang === 'zh' ? '物品签收确认 (Package Collection)' : lang === 'ms' ? 'Pengesahan Penerimaan' : 'Package Collection'}
-                    </h5>
-                  </div>
-
-                  {currentSimulatedOrder.collected ? (
-                    <div className="bg-emerald-500/10 border border-emerald-500/20 rounded-xl p-3.5 space-y-2 text-emerald-800 text-xs">
-                      <div className="flex items-start gap-2">
-                        <CheckCircle2 className="w-5 h-5 text-emerald-500 shrink-0 mt-0.5" />
-                        <div>
-                          <p className="font-extrabold text-[12px]">
-                            {lang === 'zh'
-                              ? '✓ 签收成功！您自己已在该平台更新'
-                              : lang === 'ms'
-                              ? '✓ Selesai Diambil! Anda telah mengemaskini'
-                              : '✓ Package Collected Successfully!'}
-                          </p>
-                          <p className="text-[10px] text-emerald-650 leading-normal mt-1">
-                            {lang === 'zh'
-                              ? '签收日期：'
-                              : lang === 'ms'
-                              ? 'Tarikh Ambil: '
-                              : 'Collected on: '}
-                            <strong>{currentSimulatedOrder.collectedAt ? new Date(currentSimulatedOrder.collectedAt).toLocaleString() : new Date().toLocaleString()}</strong>
-                          </p>
-                        </div>
-                      </div>
-
-                      <button
-                        type="button"
-                        onClick={() => onToggleOrderCollected?.(activeRoomId, currentSimulatedOrder.id, false)}
-                        className="text-slate-450 hover:text-slate-650 text-[10px] font-black underline cursor-pointer hover:no-underline font-sans ml-7 uppercase tracking-tight block border-none bg-transparent"
-                      >
-                        {lang === 'zh' ? '↩ 撤销签收状态' : lang === 'ms' ? '↩ Tukar belum ambil' : '↩ Undo Collection Confirmation'}
-                      </button>
-                    </div>
-                  ) : (
-                    <div className="space-y-3">
-                      <p className="text-[11px] text-slate-450 leading-normal">
-                        {lang === 'zh'
-                          ? '为了保障您的利益，当您在大厅拿到拼单包裹（如杂货、鸡蛋或牛奶等）后，请自行在这里点击下方按钮签收，团长将实时同步此状态。'
-                          : lang === 'ms'
-                          ? 'Sila klik butang di bawah untuk mengemaskini status kutipan sebaik jiran menerima barang.'
-                          : 'Please check off your package here after taking your items (milk, eggs or groceries) from the lobby location.'}
-                      </p>
-
-                      <button
-                        type="button"
-                        onClick={() => onToggleOrderCollected?.(activeRoomId, currentSimulatedOrder.id, true)}
-                        className="w-full py-3 bg-emerald-600 hover:bg-emerald-700 text-white rounded-xl text-xs font-black uppercase tracking-wider shadow-sm transition-all flex items-center justify-center gap-1.5 cursor-pointer active:scale-95 border-none font-sans"
-                      >
-                        🎁 {lang === 'zh' ? '确认已顺利提货签收' : lang === 'ms' ? 'Sahkan Sudah Terima Barang' : 'Confirm Package Collected'}
-                      </button>
-                    </div>
-                  )}
-                </div>
+                )}
 
                 {settings.status === 'gathering' && (
                   confirmCancelOrderId === currentSimulatedOrder.id ? (
@@ -2033,6 +2357,74 @@ export default function NeighborView({
                       🗑️ Cancel Order (取消订单)
                     </button>
                   )
+                )}
+              </div>
+            )}
+
+            {/* 🎁 Package Collection Confirmation Section (🎁 签收提货模块) */}
+            {(settings.status === 'arrived' || settings.status === 'completed') && (
+              <div className="border border-slate-100 rounded-2xl p-4 bg-white space-y-4 shadow-3xs mt-4 text-left">
+                <div className="flex items-center gap-2">
+                  <Gift className="w-5 h-5 text-emerald-600" />
+                  <h5 className="font-sans font-black text-xs sm:text-sm text-slate-800">
+                    {lang === 'zh' ? '物品签收确认 (Package Collection)' : lang === 'ms' ? 'Pengesahan Penerimaan' : 'Package Collection'}
+                  </h5>
+                </div>
+
+                {currentSimulatedOrder.collected ? (
+                  <div className="bg-emerald-500/10 border border-emerald-500/20 rounded-xl p-3.5 space-y-2 text-emerald-800 text-xs">
+                    <div className="flex items-start gap-2">
+                      <CheckCircle2 className="w-5 h-5 text-emerald-500 shrink-0 mt-0.5" />
+                      <div>
+                        <p className="font-extrabold text-[12px]">
+                          {lang === 'zh'
+                            ? '✓ 签收成功！您自己已在该平台更新'
+                            : lang === 'ms'
+                            ? '✓ Selesai Diambil! Anda telah mengemaskini'
+                            : '✓ Package Collected Successfully!'}
+                        </p>
+                        <p className="text-[10px] text-emerald-650 leading-normal mt-1">
+                          {lang === 'zh'
+                            ? '签收日期：'
+                            : lang === 'ms'
+                            ? 'Tarikh Ambil: '
+                            : 'Collected on: '}
+                          <strong>{currentSimulatedOrder.collectedAt ? new Date(currentSimulatedOrder.collectedAt).toLocaleString() : new Date().toLocaleString()}</strong>
+                        </p>
+                      </div>
+                    </div>
+
+                    <button
+                      type="button"
+                      onClick={() => onToggleOrderCollected?.(activeRoomId, currentSimulatedOrder.id, false)}
+                      className="text-slate-450 hover:text-slate-650 text-[10px] font-black underline cursor-pointer hover:no-underline font-sans ml-7 uppercase tracking-tight block border-none bg-transparent"
+                    >
+                      {lang === 'zh' ? '↩ 撤销签收状态' : lang === 'ms' ? '↩ Tukar belum ambil' : '↩ Undo Collection Confirmation'}
+                    </button>
+                  </div>
+                ) : (
+                  <div className="space-y-3">
+                    <p className="text-[11px] text-slate-450 leading-normal">
+                      {lang === 'zh'
+                        ? '为了保障您的利益，当您在大厅拿到拼单包裹（如杂货、鸡蛋或牛奶等）后，请自行在这里点击下方按钮签收，团长将实时同步此状态。'
+                        : lang === 'ms'
+                        ? 'Sila klik butang di bawah untuk mengemaskini status kutipan sebaik jiran menerima barang.'
+                        : 'Please check off your package here after taking your items (milk, eggs or groceries) from the lobby location.'}
+                    </p>
+
+                    <button
+                      type="button"
+                      onClick={() => {
+                        onToggleOrderCollected?.(activeRoomId, currentSimulatedOrder.id, true);
+                        setCheckoutOrderId(currentSimulatedOrder.id);
+                        setCheckoutTotal(collectedOrderCost.collectedBalanceDue);
+                        setIsQrModalOpen(true);
+                      }}
+                      className="w-full py-3 bg-emerald-600 hover:bg-emerald-700 text-white rounded-xl text-xs font-black uppercase tracking-wider shadow-sm transition-all flex items-center justify-center gap-1.5 cursor-pointer active:scale-95 border-none font-sans"
+                    >
+                      🎁 {lang === 'zh' ? '物品已领，扫码付款 (Confirm Collected & Pay)' : lang === 'ms' ? 'Sahkan Dah Ambil & Bayar' : 'Confirm Collected & Pay'}
+                    </button>
+                  </div>
                 )}
               </div>
             )}
@@ -2245,8 +2637,12 @@ export default function NeighborView({
                       <div className="flex items-start gap-1.5 text-amber-950 font-bold">
                         <AlertCircle className="w-4 h-4 text-amber-600 shrink-0 mt-0.5" />
                         <div className="leading-tight">
-                          <span className="text-xs font-black uppercase tracking-wider block">Active Order Found (已存在拼单)</span>
-                          <span className="text-[10px] text-amber-700/80 font-normal">We detected you (Unit <strong className="font-mono">{existingOrder.unitNumber}</strong>) already placed an order here worth <strong className="font-mono">RM {existingOrder.totalPayable.toFixed(2)}</strong>. How would you like to proceed?</span>
+                          <span className="text-xs font-black uppercase tracking-wider block">Active Order Found (已存在个人拼单)</span>
+                          <span className="text-[10.5px] text-amber-800/90 font-medium">
+                            {language === 'zh' 
+                              ? `系统检测到您（门牌号：${existingOrder.unitNumber}，付款人：${existingOrder.neighbourName}）在此房间已提交过价值 RM ${existingOrder.totalPayable.toFixed(2)} 的订单。您打算：`
+                              : `We detected that you (Unit: ${existingOrder.unitNumber}, Payer Name: ${existingOrder.neighbourName}) already placed an order worth RM ${existingOrder.totalPayable.toFixed(2)}. How would you like to proceed?`}
+                          </span>
                         </div>
                       </div>
 
@@ -2484,7 +2880,7 @@ export default function NeighborView({
               
               {(() => {
                 const shareUnit = (overrideReferralUnit || unitNo || "A-12-05").trim().replace(/\s+/g, '');
-                const shareUrl = `${window.location.origin}${window.location.pathname}?room=room-veggies-eggs&ref=${shareUnit}`;
+                const shareUrl = `${window.location.origin}${window.location.pathname}?room=${activeRoomId || "room-veggies-eggs"}&ref=${shareUnit}`;
                 
                 const shareMessageText = `📢 Jom group buy! We are pooling fresh Cameroon Highlands veggies & eggs from ${settings.merchantName} to hit the max community discount (20% Off)! Use my link to join this week's batch & get 10 free Welcome Coins: ${shareUrl}`;
 
@@ -2622,6 +3018,169 @@ export default function NeighborView({
         organizerName={settings.organizerName}
         organizerPhone={settings.organizerPhone}
       />
+
+      {/* 🧾 ORDER SUCCESS MODAL WITH POST-PAYMENT INSTRUCTIONS */}
+      <AnimatePresence>
+        {showCheckoutSuccessModal && (
+          <div className="fixed inset-0 z-50 flex items-center justify-center p-2 sm:p-4">
+            {/* Backdrop */}
+            <motion.div
+              initial={{ opacity: 0 }}
+              animate={{ opacity: 1 }}
+              exit={{ opacity: 0 }}
+              onClick={() => setShowCheckoutSuccessModal(false)}
+              className="fixed inset-0 bg-slate-900/65 backdrop-blur-xs"
+            />
+
+            {/* Modal Container */}
+            <motion.div
+              initial={{ scale: 0.95, opacity: 0, y: 15 }}
+              animate={{ scale: 1, opacity: 1, y: 0 }}
+              exit={{ scale: 0.95, opacity: 0, y: 15 }}
+              transition={{ type: 'spring', damping: 25, stiffness: 350 }}
+              className="relative z-10 w-full max-w-lg max-h-[96vh] sm:max-h-[90vh] flex flex-col overflow-hidden bg-white shadow-2xl rounded-[1.8rem] border border-slate-100"
+            >
+              {/* Header */}
+              <div className="bg-gradient-to-r from-emerald-600 to-teal-700 px-5 py-4 sm:px-6 sm:py-5 text-white flex items-center justify-between shrink-0">
+                <div>
+                  <h3 className="font-sans font-black text-sm sm:text-base md:text-lg flex items-center gap-2">
+                    🎉 {language === 'zh' ? '订单提交成功！' : language === 'ms' ? 'Pesanan Berjaya!' : 'Order Placed Successfully!'}
+                  </h3>
+                  <p className="text-[10px] sm:text-xs text-emerald-100 mt-0.5">
+                    {language === 'zh'
+                      ? '请查看以下货到付款安排说明'
+                      : language === 'ms'
+                      ? 'Sila semak maklumat pembayaran berikut'
+                      : 'Please review the payment arrangement below'}
+                  </p>
+                </div>
+                <button
+                  onClick={() => setShowCheckoutSuccessModal(false)}
+                  className="rounded-full p-1.5 text-white/80 hover:text-white hover:bg-white/10 transition-colors focus:outline-hidden"
+                >
+                  <X className="w-5 h-5" />
+                </button>
+              </div>
+
+              {/* Content */}
+              <div className="p-4 sm:p-6 flex flex-col overflow-y-auto flex-1 font-sans text-left space-y-4">
+                {/* Visual Order Card */}
+                <div className="bg-slate-50 border border-slate-100 rounded-2xl p-3 sm:p-4 text-center shrink-0">
+                  <span className="text-[9.5px] text-slate-400 font-bold uppercase tracking-wider block mb-1">
+                    {language === 'zh' ? '本单估计应付总额' : language === 'ms' ? 'Jumlah Anggaran Pesanan' : 'Estimated Order Total'}
+                  </span>
+                  <span className="text-xl sm:text-2xl font-black text-teal-700 font-sans block">
+                    RM {successModalAmount.toFixed(2)}
+                  </span>
+                  <span className="inline-block mt-2 bg-amber-50 text-amber-850 border border-amber-250 text-[10px] font-black px-2.5 py-0.5 rounded-full uppercase tracking-tight">
+                    💡 {language === 'zh' ? '暂无需付款 (Don\'t Pay Yet)' : language === 'ms' ? 'Belum perlu bayar' : 'No Prepayment Needed'}
+                  </span>
+                </div>
+
+                {/* Important Notice */}
+                <div className="space-y-3.5 text-xs">
+                  <div className="bg-emerald-50/60 border border-emerald-150/60 rounded-xl p-3 text-emerald-950 font-black text-[11px] sm:text-xs">
+                    {language === 'zh'
+                      ? '📢 团长重要提示：由于很多时候要等供应商运抵大厅拆箱理货，才能确认实际有货的项目与规格，因此不建议您现在先付款。'
+                      : language === 'ms'
+                      ? '📢 Nota Penting: Kami menggalakkan pembayaran dibuat selepas barang sampai sahaja bagi menjamin ketepatan stok pembekal.'
+                      : '📢 Important Notice: We highly recommend waiting for physical delivery to prevent issues with out-of-stock items or weights before paying.'}
+                  </div>
+
+                  <div className="space-y-3 pl-1">
+                    {/* Item 1 */}
+                    <div className="flex items-start gap-3">
+                      <div className="flex h-5 w-5 shrink-0 items-center justify-center rounded-full bg-emerald-100 text-emerald-800 font-extrabold text-[11px] font-mono mt-0.5">
+                        1
+                      </div>
+                      <div>
+                        <h5 className="font-extrabold text-slate-800 text-xs">
+                          {language === 'zh' ? '货到进行清点' : language === 'ms' ? 'Menunggu Barang Sampai' : 'Items delivered & check'}
+                        </h5>
+                        <p className="text-slate-500 text-[10.5px] leading-relaxed mt-0.5">
+                          {language === 'zh'
+                            ? '待供应商将商品送抵大厅，团长会先行理货，并在系统中准确核实实收产品情况。'
+                            : language === 'ms'
+                            ? 'Sila tunggu penghantaran ketibaan fizikal terlebih dahulu untuk memastikan stok sedia ada.'
+                            : 'Once the supplier delivers goods to our lobby, the organizer will count and verify physical inventory.'}
+                        </p>
+                      </div>
+                    </div>
+
+                    {/* Item 2 */}
+                    <div className="flex items-start gap-3">
+                      <div className="flex h-5 w-5 shrink-0 items-center justify-center rounded-full bg-emerald-100 text-emerald-800 font-extrabold text-[11px] font-mono mt-0.5">
+                        2
+                      </div>
+                      <div>
+                        <h5 className="font-extrabold text-slate-800 text-xs">
+                          {language === 'zh' ? '团长更新状态与群通知' : language === 'ms' ? 'Notifikasi Kumpulan WhatsApp' : 'Leader Update & WhatsApp Notice'}
+                        </h5>
+                        <p className="text-slate-500 text-[10.5px] leading-relaxed mt-0.5">
+                          {language === 'zh'
+                            ? '货到齐后，团长将在本应用里更新活动状态为“已到货(Arrived)”，且会在大楼拼团专属 WhatsApp 居民群中发送最新消息通知大家来领货。'
+                            : language === 'ms'
+                            ? 'Apabila barang sampai, penganjur (Leader) akan mengemaskini status barang kepada "Arrived" dan menghantar makluman dalam group WhatsApp penduduk.'
+                            : 'When items are sorted, the leader will set the status to "Arrived" and announce it inside our resident group buy WhatsApp group.'}
+                        </p>
+                      </div>
+                    </div>
+
+                    {/* Item 3 */}
+                    <div className="flex items-start gap-3">
+                      <div className="flex h-5 w-5 shrink-0 items-center justify-center rounded-full bg-emerald-100 text-emerald-800 font-extrabold text-[11px] font-mono mt-0.5">
+                        3
+                      </div>
+                      <div>
+                        <h5 className="font-extrabold text-slate-800 text-xs">
+                          {language === 'zh' ? '提货确认领货并扫码' : language === 'ms' ? 'Bayar Melalui "Confirm Collected"' : 'Click "Confirm Collected" to Pay'}
+                        </h5>
+                        <p className="text-slate-500 text-[10.5px] leading-relaxed mt-0.5">
+                          {language === 'zh'
+                            ? '当您来到指定大厅，核实并拿到了您所定的鸡蛋、牛奶或蔬菜等包裹后，再在当前页面点击底下的「确认已领货」按钮。系统会立即弹出 Touch \'n Go 二维码，直接扫码付款即可。本系统将自动重新计算，若有缺货/漏发的商品将不计入最终总价，方便无忧！'
+                            : language === 'ms'
+                            ? 'Ambil bungkusan pesanan anda, lalu klik "Confirm Collected & Pay". Sila imbas QR Touch \'n Go untuk bayar hanya untuk barangan yang sampai.'
+                            : 'When collecting items, select "Confirm Collected". The system will instantly bring up the Touch \'n Go QR for exact physical goods received so you do not prepay for shortages.'}
+                        </p>
+                      </div>
+                    </div>
+
+                    {/* Item 4 */}
+                    <div className="flex items-start gap-3">
+                      <div className="flex h-5 w-5 shrink-0 items-center justify-center rounded-full bg-emerald-100 text-emerald-800 font-extrabold text-[11px] font-mono mt-0.5">
+                        4
+                      </div>
+                      <div>
+                        <h5 className="font-extrabold text-slate-800 text-xs">
+                          {language === 'zh' ? '无忧售后协商保障' : language === 'ms' ? 'Jaminan Pemulangan & Tukaran' : 'Hassle-Free Post-Sale Guarantee'}
+                        </h5>
+                        <p className="text-slate-500 text-[10.5px] leading-relaxed mt-0.5">
+                          {language === 'zh'
+                            ? '如果您在自提包裹或到家后，发现商品存在质量问题、漏配或损坏，无需担心，可以随时联系团长直接安排退款或协助调换实物。'
+                            : language === 'ms'
+                            ? 'Jika anda dapati barang rosak, kurang atau bermasalah, hubungi penganjur secepat mungkin untuk bayaran balik atau tukar.'
+                            : 'If there are any issue with your order package contents (shortages, damages, quality defects), contact the leader anytime for instant cash refund or replacement.'}
+                        </p>
+                      </div>
+                    </div>
+                  </div>
+                </div>
+
+                {/* Footer buttons */}
+                <div className="pt-2 shrink-0">
+                  <button
+                    type="button"
+                    onClick={() => setShowCheckoutSuccessModal(false)}
+                    className="w-full py-3 bg-emerald-600 hover:bg-emerald-700 text-white rounded-xl text-xs font-bold font-sans transition-all cursor-pointer shadow-xs uppercase tracking-wider text-center"
+                  >
+                    {language === 'zh' ? '好的，我知道了' : language === 'ms' ? 'Faham & Selesai' : 'Okay, Understood'}
+                  </button>
+                </div>
+              </div>
+            </motion.div>
+          </div>
+        )}
+      </AnimatePresence>
 
       {zoomedImage && (
         <ImageZoomModal src={zoomedImage} onClose={() => setZoomedImage(null)} />

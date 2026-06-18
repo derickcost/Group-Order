@@ -8,7 +8,7 @@ import {
   Users, CheckCircle2, DollarSign, Settings, 
   Trash2, AlertCircle, TrendingUp, Check, X, ShieldAlert, Eye, Search, Package, Truck, ArrowRight, UserCheck, Download
 } from 'lucide-react';
-import { NeighbourOrder, Product, GroupBuySettings, DiscountTier, GroupBuyRoom } from '../types';
+import { NeighbourOrder, Product, GroupBuySettings, DiscountTier, GroupBuyRoom, ActivityLog } from '../types';
 import ImageZoomModal from './ImageZoomModal';
 
 interface LeaderViewProps {
@@ -47,6 +47,7 @@ interface LeaderViewProps {
   language?: 'en' | 'zh' | 'ms';
   activeRoomId?: string;
   onToggleOrderCollected?: (roomId: string, orderId: string, collected: boolean) => void;
+  activityLogs?: ActivityLog[];
 }
 
 export default function LeaderView({
@@ -78,6 +79,7 @@ export default function LeaderView({
   language = 'en',
   activeRoomId = '',
   onToggleOrderCollected,
+  activityLogs = [],
 }: LeaderViewProps) {
   const tLeader = useMemo(() => {
     const dict = {
@@ -91,6 +93,7 @@ export default function LeaderView({
         tabPickupChecklist: '🎯 Lobby Pickup Checklist',
         tabProductManager: '📦 Product Manager & Prices',
         tabConfigs: '⚙️ Campaign Configs',
+        tabLogs: '📜 Activity Logs',
         addProduceTitle: 'Add New Produce to Master Directory',
         linkCampaign: 'Link directly to this campaign?',
         linkCampaignDesc: 'Also sell in current live store tab',
@@ -128,6 +131,7 @@ export default function LeaderView({
         tabPickupChecklist: '🎯 邻里大厅取件核销',
         tabProductManager: '📦 发起选品上架管理',
         tabConfigs: '⚙️ 拼团规则设置',
+        tabLogs: '📜 邻居动态日志',
         addProduceTitle: '上架全新商品到品类大库',
         linkCampaign: '直接关联并在此拼单中上架？',
         linkCampaignDesc: '同时在当前进行的拼单店铺页面上架销售',
@@ -165,6 +169,7 @@ export default function LeaderView({
         tabPickupChecklist: '🎯 Semakan Pengambilan Lobi',
         tabProductManager: '📦 Urusan Produk & Harga',
         tabConfigs: '⚙️ Konfigurasi Kumpulan',
+        tabLogs: '📜 Log Aktiviti Jiran',
         addProduceTitle: 'Tambah Produk Baru ke Direktori Induk',
         linkCampaign: 'Pautkan terus ke kempen ini?',
         linkCampaignDesc: 'Serta jual dalam tab kedai langsung sekarang',
@@ -199,7 +204,7 @@ export default function LeaderView({
   // UI states
   const [zoomedImage, setZoomedImage] = useState<string | null>(null);
   const [confirmDeleteProductId, setConfirmDeleteProductId] = useState<string | null>(null);
-  const [activeTab, setActiveTab] = useState<'orders' | 'checklist' | 'supplier' | 'settings'>('orders');
+  const [activeTab, setActiveTab] = useState<'orders' | 'checklist' | 'supplier' | 'products' | 'settings' | 'logs'>('orders');
   const [selectedOrderForSlip, setSelectedOrderForSlip] = useState<NeighbourOrder | null>(null);
   const [priceEditingProductId, setPriceEditingProductId] = useState<string | null>(null);
   const [priceEditingValue, setPriceEditingValue] = useState<string>('');
@@ -665,9 +670,15 @@ export default function LeaderView({
           <div className="grid grid-cols-2 sm:grid-cols-4 md:grid-cols-6 lg:grid-cols-8 gap-3 max-h-48 overflow-y-auto pr-1">
             {campaignProducts.map(p => (
               <div key={p.id} className="bg-white rounded-2xl p-2.5 border border-slate-100/80 flex flex-col gap-1.5 items-center justify-between text-center shadow-3xs">
-                <div className="w-10 h-10 rounded-xl bg-slate-50 overflow-hidden shrink-0 border border-slate-100 flex items-center justify-center">
+                <div className="w-14 h-14 rounded-2xl bg-slate-50 overflow-hidden shrink-0 border border-slate-100 flex items-center justify-center">
                   {p.image ? (
-                    <img src={p.image} alt={p.name} className="w-full h-full object-cover" referrerPolicy="no-referrer" />
+                    <img 
+                      src={p.image} 
+                      alt={p.name} 
+                      className="w-full h-full object-cover cursor-zoom-in hover:scale-105 transition-transform" 
+                      referrerPolicy="no-referrer" 
+                      onClick={() => setZoomedImage(p.image)}
+                    />
                   ) : (
                     <span className="text-lg">🥬</span>
                   )}
@@ -740,6 +751,17 @@ export default function LeaderView({
             }`}
           >
             {tLeader.tabConfigs}
+          </button>
+
+          <button
+            onClick={() => setActiveTab('logs')}
+            className={`px-6 py-4.5 text-xs font-black border-b-2 whitespace-nowrap transition-all ${
+              activeTab === 'logs'
+                ? 'border-emerald-600 text-emerald-800 bg-white'
+                : 'border-transparent text-slate-500 hover:text-slate-850'
+            }`}
+          >
+            {tLeader.tabLogs}
           </button>
         </div>
 
@@ -1169,6 +1191,22 @@ export default function LeaderView({
                 <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
                   {orders.map(o => {
                     const totalQty = o.items.reduce((acc, c) => acc + c.quantity, 0);
+                    const collectedItems = o.items.filter(item => item.collected !== false);
+                    const collectedSubtotal = collectedItems.reduce((sum, item) => {
+                      const actualQty = item.collectedQty !== undefined ? item.collectedQty : item.quantity;
+                      return sum + (actualQty * item.unitPrice);
+                    }, 0);
+                    const orderDiscountAmount = Number(((collectedSubtotal * summaryStats.activeDiscount) / 100).toFixed(2));
+                    const hasAnyCollected = collectedItems.length > 0;
+                    const orderDeliveryFee = hasAnyCollected ? o.deliveryFee : 0;
+                    const orderCoinDiscount = o.coinDiscount || 0;
+                    const orderFinalGrandTotal = Math.max(0, collectedSubtotal - orderDiscountAmount + orderDeliveryFee - orderCoinDiscount);
+                    
+                    const hasUncollected = o.items.some(item => {
+                      const actualQty = item.collectedQty !== undefined ? item.collectedQty : item.quantity;
+                      return item.collected === false || actualQty < item.quantity;
+                    });
+
                     return (
                       <div 
                         key={o.id} 
@@ -1177,7 +1215,7 @@ export default function LeaderView({
                         <div>
                           <div className="flex justify-between items-start border-b border-slate-50 pb-2.5 mb-2.5">
                             <div>
-                              <span className="font-bold text-slate-800 text-sm">{o.neighbourName}</span>
+                               <span className="font-bold text-slate-800 text-sm">{o.neighbourName}</span>
                               <span className="text-[10px] text-slate-400 block font-mono">Room Block No: {o.unitNumber}</span>
                             </div>
                             <span className={`px-2 py-0.5 rounded text-[10px] font-bold font-mono uppercase ${
@@ -1193,18 +1231,43 @@ export default function LeaderView({
 
                           <span className="text-[10px] text-slate-400 font-bold uppercase tracking-wider block mb-1">Assortment Checklist</span>
                           <div className="space-y-1">
-                            {o.items.map(item => (
-                              <div key={item.productId} className="flex justify-between text-xs text-slate-600 font-medium">
-                                <span className="break-words whitespace-normal leading-normal pr-3 flex-1">• {item.productName}</span>
-                                <span className="font-bold text-slate-800 font-mono">x{item.quantity}</span>
-                              </div>
-                            ))}
+                            {o.items.map(item => {
+                              const isCollected = item.collected !== false;
+                              const actualQty = item.collectedQty !== undefined ? item.collectedQty : item.quantity;
+                              const hasShortage = isCollected && actualQty < item.quantity;
+                              return (
+                                <div key={item.productId} className={`flex justify-between text-xs font-medium ${isCollected ? 'text-slate-600' : 'text-rose-500 bg-rose-50/50 p-1 rounded line-through'}`}>
+                                  <span className="break-words whitespace-normal leading-normal pr-3 flex-1 text-left">
+                                    {isCollected ? '• ' : '❌ [' + (language === 'zh' ? '缺货/未领' : 'OOS') + '] '} 
+                                    {item.productName}
+                                    {hasShortage && (
+                                      <span className="text-[10px] text-amber-750 font-extrabold ml-1.5 bg-amber-50 border border-amber-100 px-1 rounded uppercase tracking-tight">
+                                        {language === 'zh' ? `设缺 ${item.quantity - actualQty} 件` : `Short -${item.quantity - actualQty}`}
+                                      </span>
+                                    )}
+                                  </span>
+                                  <span className={`font-bold font-mono ${isCollected ? 'text-slate-800' : 'text-rose-650'}`}>
+                                    x{isCollected ? actualQty : item.quantity}
+                                  </span>
+                                </div>
+                              );
+                            })}
                           </div>
                         </div>
 
                         {/* Slide to delivery check toggles */}
                         <div className="mt-4 pt-3 border-t border-slate-50 flex items-center justify-between">
-                          <span className="text-xs text-slate-400">Total payable: <strong className="font-mono text-slate-700">RM {o.totalPayable.toFixed(2)}</strong></span>
+                          <span className="text-xs text-slate-400 text-left leading-tight">
+                            {language === 'zh' ? '最终实付: ' : 'Final payable: '}
+                            <strong className={`font-mono text-xs block sm:inline ${hasUncollected ? 'text-rose-600 font-black text-sm' : 'text-slate-750'}`}>
+                              RM {orderFinalGrandTotal.toFixed(2)}
+                            </strong>
+                            {hasUncollected && (
+                              <span className="text-[8.5px] text-amber-600 block font-sans">
+                                ({language === 'zh' ? '已扣减缺货' : 'OOS items excluded'})
+                              </span>
+                            )}
+                          </span>
                           
                           <label className="inline-flex items-center gap-2 text-xs font-semibold text-slate-605 cursor-not-allowed select-none opacity-90">
                             <input 
@@ -1272,7 +1335,13 @@ export default function LeaderView({
                         />
                         <div className="w-11 h-11 rounded-xl bg-white overflow-hidden shrink-0 border border-slate-100 flex items-center justify-center">
                           {prod.image ? (
-                            <img src={prod.image} alt={prod.name} className="w-full h-full object-cover" referrerPolicy="no-referrer" />
+                            <img 
+                              src={prod.image} 
+                              alt={prod.name} 
+                              className="w-full h-full object-cover cursor-zoom-in hover:scale-105 transition-transform" 
+                              referrerPolicy="no-referrer" 
+                              onClick={() => setZoomedImage(prod.image)} 
+                            />
                           ) : (
                             <span className="text-lg">🥬</span>
                           )}
@@ -1897,6 +1966,78 @@ export default function LeaderView({
                   </div>
                 </form>
               </div>
+            </div>
+          )}
+
+          {/* TAB 6: NEIGHBOR ACTIVITY LOGS */}
+          {activeTab === 'logs' && (
+            <div className="space-y-4">
+              <div>
+                <h4 className="font-bold text-slate-800 text-sm">
+                  {language === 'zh' ? '实时邻居进驻 & 下单活动流' : 'Live Neighbors Feed & Order Activities'}
+                </h4>
+                <p className="text-xs text-slate-400">
+                  {language === 'zh' ? '查看本房间内的所有下单、废单、改单以及确认拿货的时间记录' : 'Review live timestamps of placing, modifying, canceling and collecting orders inside this campaign.'}
+                </p>
+              </div>
+
+              {/* Activity Log list */}
+              {(() => {
+                const roomLogs = (activityLogs || []).filter(log => log.roomId === activeRoomId);
+
+                if (roomLogs.length === 0) {
+                  return (
+                    <div className="bg-slate-50/50 border border-slate-150 rounded-2xl p-8 text-center text-slate-450 italic text-xs font-sans">
+                      {language === 'zh' ? '暂无本场活动动态日志。' : 'No activity logs in this campaign room yet.'}
+                    </div>
+                  );
+                }
+
+                return (
+                  <div className="border border-slate-200/60 bg-white rounded-2xl p-4 divide-y divide-slate-100 max-h-[500px] overflow-y-auto shadow-3xs text-left">
+                    {roomLogs.map((log) => {
+                      // Determine elegant colors based on text keywords/types
+                      const isOrder = log.message.includes('order') || log.message.includes('Order') || log.message.includes('订单') || log.message.includes('Pesanan');
+                      const isDelete = log.message.includes('Canceled') || log.message.includes('Deleted') || log.message.includes('canceled') || log.message.includes('cancel') || log.message.includes('取消') || log.message.includes('Batal');
+                      const isPayment = log.message.includes('payment') || log.message.includes('Paid') || log.message.includes('paid') || log.message.includes('approved') || log.message.includes('Pay') || log.message.includes('付款') || log.message.includes('Bayar');
+                      const isEdit = log.message.includes('modified') || log.message.includes('edited') || log.message.includes('modified') || log.message.includes('修改') || log.message.includes('Kemaskini');
+
+                      let badgeClass = 'bg-blue-50 text-blue-700';
+                      let label = 'System';
+
+                      if (isDelete) {
+                        badgeClass = 'bg-rose-50 text-rose-700 border border-rose-100';
+                        label = language === 'zh' ? '废单/取消' : 'Cancel';
+                      } else if (isEdit) {
+                        badgeClass = 'bg-amber-50 text-amber-700 border border-amber-100';
+                        label = language === 'zh' ? '改单' : 'Update';
+                      } else if (isPayment) {
+                        badgeClass = 'bg-emerald-50 text-emerald-700 border border-emerald-100';
+                        label = language === 'zh' ? '款项审核' : 'Payment';
+                      } else if (isOrder) {
+                        badgeClass = 'bg-indigo-50 text-indigo-700 border border-indigo-100';
+                        label = language === 'zh' ? '拼单下单' : 'Order';
+                      }
+
+                      return (
+                        <div key={log.id} className="py-3 flex items-start gap-3 text-xs font-sans">
+                          <span className={`px-2 py-0.5 rounded text-[10px] font-black uppercase shrink-0 ${badgeClass}`}>
+                            {label}
+                          </span>
+                          <div className="flex-1 min-w-0">
+                            <p className="text-slate-855 font-medium leading-relaxed break-words whitespace-normal font-sans">
+                              {log.message}
+                            </p>
+                            <p className="text-[10px] text-slate-400 font-mono mt-1">
+                              {new Date(log.timestamp).toLocaleString()}
+                            </p>
+                          </div>
+                        </div>
+                      );
+                    })}
+                  </div>
+                );
+              })()}
             </div>
           )}
 

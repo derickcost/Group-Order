@@ -595,11 +595,12 @@ export default function App() {
     if (!activeRoom) return [];
     // Get the products of activeRoom, but override/enrich details from globalProducts and filter deleted!
     return activeRoom.products
-      .filter(p => !p.deletedAt)
       .map(roomProd => {
         const globalProd = globalProducts.find(gp => gp.id === roomProd.id);
-        return globalProd ? { ...roomProd, ...globalProd } : roomProd;
-      });
+        if (!globalProd) return null; // Filter out permanently deleted
+        return { ...roomProd, ...globalProd };
+      })
+      .filter((p): p is Product => p !== null && !p.deletedAt);
   }, [activeRoom, globalProducts]);
   const orders = activeRoom ? activeRoom.orders : [];
   const settings = activeRoom ? activeRoom.settings : {} as GroupBuySettings;
@@ -797,6 +798,48 @@ export default function App() {
     if (orderObj) {
       addLog(
         `🎁 [${targetedRoom?.title.split('：')[0] || 'Room'}] Order collected status updated to ${collected ? 'COLLECTED (已签收)' : 'UNCOLLECTED (未签收)'} for ${orderObj.neighbourName} (${orderObj.unitNumber})!`,
+        'system'
+      );
+    }
+  };
+
+  // 7b2. Toggle order item collected status
+  const handleToggleOrderItemCollected = (roomId: string, orderId: string, productId: string, collected: boolean, collectedQty?: number) => {
+    setRooms(prev => prev.map(r => {
+      if (r.id === roomId) {
+        const updated = r.orders.map(o => {
+          if (o.id === orderId) {
+            const updatedItems = o.items.map(item => {
+              if (item.productId === productId) {
+                const targetQty = collectedQty !== undefined ? collectedQty : (item.collectedQty !== undefined ? item.collectedQty : item.quantity);
+                return { 
+                  ...item, 
+                  collected,
+                  collectedQty: collected ? targetQty : 0
+                };
+              }
+              return item;
+            });
+            return {
+              ...o,
+              items: updatedItems
+            };
+          }
+          return o;
+        });
+        return { ...r, orders: updated };
+      }
+      return r;
+    }));
+
+    // Logger
+    const targetedRoom = rooms.find(r => r.id === roomId);
+    const orderObj = targetedRoom?.orders.find(o => o.id === orderId);
+    const itemObj = orderObj?.items.find(i => i.productId === productId);
+    if (orderObj && itemObj) {
+      const displayQty = collectedQty !== undefined ? collectedQty : (itemObj.collectedQty !== undefined ? itemObj.collectedQty : itemObj.quantity);
+      addLog(
+        `📦 [${targetedRoom?.title.split('：')[0] || 'Room'}] ${orderObj.neighbourName} (${orderObj.unitNumber}) marked "${itemObj.productName}" as ${collected ? `COLLECTED (已到货 x${displayQty})` : 'NOT ARRIVED (未领/缺货)'}!`,
         'system'
       );
     }
@@ -1124,7 +1167,7 @@ export default function App() {
     const newRoomId = 'room-' + Date.now() + Math.random().toString(36).slice(-3);
     
     // Select starting products based on selected product IDs from globalProducts
-    const baseProducts = globalProducts.filter(gp => selectedProductIds.includes(gp.id));
+    const baseProducts = globalProducts.filter(gp => !gp.deletedAt && selectedProductIds.includes(gp.id));
 
     const tngCode = sellerProfile.tngQrCode || INITIAL_SETTINGS.tngQrCodeUrl;
 
@@ -1652,7 +1695,7 @@ export default function App() {
             {/* Roles conditional rendering */}
             {role === 'neighbor' ? (
               <NeighborView
-                products={globalProducts.filter(p => !p.isDeleted)}
+                products={products}
                 orders={orders}
                 settings={{ ...settings, tngQrCodeUrl: sellerProfile.tngQrCode || settings.tngQrCodeUrl }}
                 discountTiers={discountTiers}
@@ -1679,10 +1722,11 @@ export default function App() {
                 language={language}
                 activeRoomId={selectedRoomId || ''}
                 onToggleOrderCollected={handleToggleOrderCollected}
+                onToggleOrderItemCollected={handleToggleOrderItemCollected}
               />
             ) : (
               <LeaderView
-                products={globalProducts.filter(p => !p.isDeleted)}
+                products={products}
                 orders={orders}
                 settings={{ ...settings, tngQrCodeUrl: sellerProfile.tngQrCode || settings.tngQrCodeUrl }}
                 discountTiers={discountTiers}
@@ -1708,6 +1752,7 @@ export default function App() {
                 language={language}
                 activeRoomId={selectedRoomId || ''}
                 onToggleOrderCollected={handleToggleOrderCollected}
+                activityLogs={activityLogs}
               />
             )}
           </div>
@@ -2880,7 +2925,7 @@ export default function App() {
                     alert('Please enter a Group Buy Title!');
                     return;
                   }
-                  const defaultProductIds = globalProducts.map(p => p.id);
+                  const defaultProductIds = globalProducts.filter(p => !p.deletedAt).map(p => p.id);
                   handleCreateRoom(
                     newRoomTitle.trim(),
                     newRoomEmoji,
@@ -4644,32 +4689,54 @@ export default function App() {
 
                               {/* 🎁 Package Collection Control & Receipt details */}
                               <div className="mt-2 text-[11px] pt-2 border-t border-slate-100 flex flex-wrap items-center justify-between gap-2 bg-slate-50/50 -mx-4 -mb-4 p-3 rounded-b-2xl">
-                                {order.collected ? (
-                                  <div className="flex items-center gap-1 text-emerald-800 font-black">
-                                    <span className="text-emerald-600">✓</span>
-                                    <span>{language === 'zh' ? '自提已签收' : language === 'ms' ? 'Selesai Diambil' : 'Item Collected'}</span>
-                                    <button
-                                      type="button"
-                                      onClick={() => {
-                                        handleToggleOrderCollected(order.roomId, order.id, false);
-                                      }}
-                                      className="text-slate-400 hover:text-rose-600 font-black underline cursor-pointer text-[9.5px] ml-1.5 border-none bg-transparent"
-                                      title="Undo item collection check"
-                                    >
-                                      [{language === 'zh' ? '撤销' : 'Undo'}]
-                                    </button>
-                                  </div>
-                                ) : (
-                                  <button
-                                    type="button"
-                                    onClick={() => {
-                                      handleToggleOrderCollected(order.roomId, order.id, true);
-                                    }}
-                                    className="py-1 px-2.5 bg-amber-50 hover:bg-amber-100 text-amber-850 hover:text-amber-900 border border-amber-250 rounded-lg font-black text-[9.5px] cursor-pointer active:scale-95 transition-all"
-                                  >
-                                    🎁 {language === 'zh' ? '确认我已自提签收' : language === 'ms' ? 'Sahkan Dah Ambil' : 'Confirm Package Collected'}
-                                  </button>
-                                )}
+                                {(() => {
+                                  const roomObj = rooms.find(r => r.id === order.roomId);
+                                  const roomStatus = roomObj?.settings?.status || 'gathering';
+                                  const isArrivedOrCompleted = roomStatus === 'arrived' || roomStatus === 'completed';
+
+                                  if (isArrivedOrCompleted) {
+                                    if (order.collected) {
+                                      return (
+                                        <div className="flex items-center gap-1 text-emerald-800 font-black">
+                                          <span className="text-emerald-600">✓</span>
+                                          <span>{language === 'zh' ? '自提已签收' : language === 'ms' ? 'Selesai Diambil' : 'Item Collected'}</span>
+                                          <button
+                                            type="button"
+                                            onClick={() => {
+                                              handleToggleOrderCollected(order.roomId, order.id, false);
+                                            }}
+                                            className="text-slate-400 hover:text-rose-600 font-black underline cursor-pointer text-[9.5px] ml-1.5 border-none bg-transparent"
+                                            title="Undo item collection check"
+                                          >
+                                            [{language === 'zh' ? '撤销' : 'Undo'}]
+                                          </button>
+                                        </div>
+                                      );
+                                    } else {
+                                      return (
+                                        <button
+                                          type="button"
+                                          onClick={() => {
+                                            handleToggleOrderCollected(order.roomId, order.id, true);
+                                          }}
+                                          className="py-1 px-2.5 bg-amber-50 hover:bg-amber-100 text-amber-850 hover:text-amber-900 border border-amber-250 rounded-lg font-black text-[9.5px] cursor-pointer active:scale-95 transition-all animate-pulse"
+                                        >
+                                          🎁 {language === 'zh' ? '物品已领，扫码付款 (Dah Ambil & Bayar)' : language === 'ms' ? 'Sahkan Dah Ambil & Bayar' : 'Confirm Collected & Pay'}
+                                        </button>
+                                      );
+                                    }
+                                  } else {
+                                    return (
+                                      <div className="flex items-center gap-1 text-indigo-800 font-extrabold bg-indigo-50/60 border border-indigo-100 px-2 py-0.5 rounded-lg text-[9px] uppercase tracking-tight">
+                                        <span>⏳ {
+                                          roomStatus === 'gathering' ? (language === 'zh' ? '拼单中 (Gathering)' : 'Gathering...') :
+                                          roomStatus === 'ordered' ? (language === 'zh' ? '已向厂商订货 (Ordered)' : 'Ordered') :
+                                          (language === 'zh' ? '配送中 (Delivering)' : 'Delivering...')
+                                        }</span>
+                                      </div>
+                                    );
+                                  }
+                                })()}
 
                                 <div className="flex gap-1.5 shrink-0">
                                   <button
@@ -5021,6 +5088,7 @@ export default function App() {
                   setNewRoomDiscountTiers(INITIAL_DISCOUNT_TIERS);
                   setShowModeSelector(false);
                   setShowCreateForm(true);
+                  setHomepageLeaderTab('campaigns');
                 }}
                 className="group flex flex-col p-5 bg-slate-50 hover:bg-emerald-50 border border-slate-200/60 hover:border-emerald-300 rounded-[1.8rem] text-left transition-all cursor-pointer hover:shadow-md font-sans"
               >
@@ -5055,6 +5123,7 @@ export default function App() {
                   ]);
                   setShowModeSelector(false);
                   setShowCreateForm(true);
+                  setHomepageLeaderTab('campaigns');
                 }}
                 className="group flex flex-col p-5 bg-slate-50 hover:bg-teal-50 border border-slate-200/60 hover:border-teal-300 rounded-[1.8rem] text-left transition-all cursor-pointer hover:shadow-md font-sans"
               >

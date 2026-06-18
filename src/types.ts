@@ -21,6 +21,9 @@ export interface OrderItem {
   productName: string;
   quantity: number;
   unitPrice: number; // price at checkout
+  unit?: string; // unit type e.g., "pack", "kg"
+  collected?: boolean; // itemized collection status
+  collectedQty?: number; // actual collected quantity (for supply shortages)
 }
 
 export interface NeighbourOrder {
